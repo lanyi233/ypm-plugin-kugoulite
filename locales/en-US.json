@@ -68,5 +68,6 @@
   "跟随播放器（320k）": "Follow the player (320k)",
   "标准 128k": "Standard 128k",
   "高 320k": "High 320k",
-  "无损 FLAC": "Lossless FLAC"
+  "无损 FLAC": "Lossless FLAC",
+  "这首歌查不到曲名，没法收藏到酷狗": "No title could be found for this track, so it cannot be saved to Kugou"
 }

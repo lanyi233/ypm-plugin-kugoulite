@@ -528,11 +528,27 @@ function toTrack(raw) {
     '',
   ).toLowerCase();
   if (!hash) return null;
-  const name = String(
+  let name = String(
     pick(raw, 'songname', 'SongName', 'name', 'audio_name', 'ori_audio_name', 'filename') ||
     pick(base, 'audio_name') ||
     '',
   ).trim();
+  if (!name) return null;
+  // 「我喜欢」和别人的歌单里，条目只有 name 字段，而且是「歌手 - 歌名」整串
+  // （搜索/专辑接口才有单给曲名的 songname）。不剥掉的话界面上歌手会显示两遍。
+  let artists = trackArtists(raw);
+  const first = artists.length ? String(artists[0].name || '') : '';
+  if (first && name.startsWith(first + ' - ')) {
+    name = name.slice(first.length + 3).trim();
+  } else if (!artists.length) {
+    // 少数老条目连歌手都给不出来，只剩「歌手 - 歌名」这一串。拆开当歌手用，
+    // 总比界面上一条歌手都没有好。
+    const cut = name.indexOf(' - ');
+    if (cut > 0) {
+      artists = [{ id: '', name: name.slice(0, cut).trim(), imageUrl: '' }];
+      name = name.slice(cut + 3).trim();
+    }
+  }
   if (!name) return null;
   const albumId = Number(pick(raw, 'album_id', 'AlbumID', 'albumid') || pick(base, 'album_id') || 0);
   const audioId = Number(
@@ -551,7 +567,7 @@ function toTrack(raw) {
   return {
     id: trackId(hash, albumId, audioId, duration),
     name,
-    artists: trackArtists(raw),
+    artists,
     album: { id: String(albumId || ''), name: albumName, imageUrl: img(albumCover, 400) },
     duration,
     url: 'https://www.kugou.com/song/#hash=' + hash + '&album_id=' + albumId,
@@ -1624,12 +1640,44 @@ export async function isLiked({ ids }) {
   return list.map((id) => hashes.has(parseId(id).hash));
 }
 
+// 收藏时酷狗要求带曲名，空名字会被判成非法条目（error_code 20010）。
+// TRACK_META 只在本次进程里、且歌曲经过 toTrack 时才有值：应用重启后直接放
+// 上次的队列、或者歌单走了磁盘缓存，这里就是空的。那就按 hash 问一次匿名
+// 的 playInfo 接口把名字补回来（它不需要登录，也不需要签名）。
+async function trackNameOf(hash) {
+  const cached = TRACK_META.get(hash);
+  if (cached) return cached;
+  const h = String(hash || '').toUpperCase();
+  if (!h) return '';
+  const d = await httpJson('https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=' + h);
+  let name = String((d && (d.songName || d.songname)) || '').trim();
+  if (!name && d && d.fileName) {
+    // fileName 是「歌手 - 歌名」整串，剥掉歌手部分。
+    const full = String(d.fileName).trim();
+    const singer = String(d.author_name || '').trim();
+    name = singer && full.startsWith(singer + ' - ') ? full.slice(singer.length + 3).trim() : full;
+  }
+  if (!name) return '';
+  if (TRACK_META.size > 2000) TRACK_META.clear();
+  TRACK_META.set(String(hash), name);
+  return name;
+}
+
 export async function like({ id, on }) {
   if (!loggedIn()) throw fail(T('请先登录酷狗账号'), 'signIn');
   const t = parseId(id);
   const a = auth();
   const listid = 2;
   if (on) {
+    // 已经在「我喜欢」里就别再发一次：add_song 不是幂等的，重复调会在歌单里
+    // 留下两条同样的歌。
+    try {
+      if ((await likedHashes()).has(t.hash)) return;
+    } catch (e) { /* 查不到就按没收藏处理，让酷狗自己判 */ }
+    const name = await trackNameOf(t.hash);
+    // 名字补不到就别发：空名字会在酷狗里留下一条没有标题的收藏，
+    // 而且接口会回 20010，让人误以为是网络问题。
+    if (!name) throw fail(T('这首歌查不到曲名，没法收藏到酷狗'), 'unsupported');
     const r = await api('/cloudlist.service/v6/add_song', {
       method: 'POST',
       params: { last_time: Math.floor(Date.now() / 1000), last_area: 'gztx', userid: Number(a.userid) || 0, token: a.token },
@@ -1643,7 +1691,7 @@ export async function like({ id, on }) {
         scene: 'false;null',
         data: [{
           number: 1,
-          name: TRACK_META.get(t.hash) || '',
+          name,
           hash: t.hash.toUpperCase(),
           size: 0,
           sort: 0,
