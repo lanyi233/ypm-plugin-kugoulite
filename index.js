@@ -858,6 +858,12 @@ async function myPlaylists() {
     p.trackCount = Number(pick(x, 'count', 'm_count', 'song_count') || 0);
     // 自己建的（type=0）算「我的」，收藏来的（type=1）归到「收藏」。
     p.mine = Number(x.type || 0) === 0;
+    // /v7/get_all_list 返回的就是「我的歌单」：能出现在这里的，要么是自己建的
+    // （type=0），要么是收藏来的（type=1）。所以 type=1 就等于「已收藏」，
+    // 宿主正是靠这个字段把歌单放进库页的「收藏的歌单」。
+    p.saved = Number(x.type || 0) === 1;
+    // 默认收藏（is_def=1）和「我喜欢」（is_def=2）不能改名、不能删。
+    p.fixed = Number(x.is_def || 0) > 0;
     return p;
   }).filter((p) => p.name);
 }
@@ -1584,6 +1590,13 @@ export async function playlist({ id }) {
   const songs = await loadListTracks(pid);
   a.tracks = songs.tracks;
   a.trackCount = songs.total || a.trackCount;
+  // 歌单详情页的心形只认这里回的 saved / fixed（宿主 remote.dart 靠它渲染）。
+  const meta = await myListMeta(pid).catch(() => null);
+  if (meta) {
+    a.mine = meta.mine;
+    a.saved = meta.saved;
+    a.fixed = meta.fixed;
+  }
   return a;
 }
 
@@ -1665,6 +1678,8 @@ async function trackNameOf(hash) {
 
 export async function like({ id, on }) {
   if (!loggedIn()) throw fail(T('请先登录酷狗账号'), 'signIn');
+  // 这行日志是排障用的锚点：宿主点红心后如果日志里没有它，说明请求根本没到插件。
+  console.log('kugou-lite: like ' + id + ' on=' + (on ? 1 : 0));
   const t = parseId(id);
   const a = auth();
   const listid = 2;
@@ -1704,6 +1719,7 @@ export async function like({ id, on }) {
     });
     const ok = (r.json && (r.json.status === 1 || (r.json.data && r.json.data.status === 1))) || false;
     if (!ok) throw fail(T('收藏失败，请稍后再试'));
+    console.log('kugou-lite: 已收藏 ' + name);
   } else {
     // 取消收藏要酷狗那边的 fileid，从「我喜欢」里按 hash 找。
     const fileid = await findLikedFileId(t.hash);
@@ -1978,11 +1994,15 @@ export async function addToPlaylist({ id, trackIds }) {
   const ids = trackIds || [];
   if (!ids.length) return;
   const a = auth();
-  const rows = ids.map((tid, i) => {
-    const t = parseId(tid);
-    return {
+  // 和收藏一样，酷狗要求带曲名，空名字会被判成非法条目（error_code 20010）。
+  const rows = [];
+  for (let i = 0; i < ids.length; i++) {
+    const t = parseId(ids[i]);
+    const name = await trackNameOf(t.hash);
+    if (!name) throw fail(T('这首歌唱不了，换一首试试'));
+    rows.push({
       number: i + 1,
-      name: TRACK_META.get(t.hash) || '',
+      name,
       hash: t.hash.toUpperCase(),
       size: 0,
       sort: 0,
@@ -1990,8 +2010,8 @@ export async function addToPlaylist({ id, trackIds }) {
       bitrate: 0,
       album_id: t.albumId,
       mixsongid: t.audioId,
-    };
-  });
+    });
+  }
   const r = await api('/cloudlist.service/v6/add_song', {
     method: 'POST',
     params: { last_time: nowSec(), last_area: 'gztx', userid: meId(), token: a.token },
@@ -2054,16 +2074,39 @@ export async function movePlaylistTrack({ id, from, to }) {
 }
 
 // 收藏状态在界面里是按「我的歌单里有没有指向它」算的，所以这里也按同一个口径找。
-async function myListFor(gid) {
-  const lists = await allLists(true);
-  const listid = listIdOf(gid);
-  return lists.lists.find((x) => Number(x.listid) === listid) ||
-    lists.lists.find((x) => String(x.list_create_gid || '') === String(gid)) ||
-    null;
+// 先认来源 gid（收藏来的歌单一定带 list_create_gid），再退回按 listid 找自己的歌单：
+// 反过来的话，别人的 listid 正好撞上自己某个歌单时会被误判成已收藏。
+async function myListFor(gid, force) {
+  const lists = await allLists(force === undefined ? true : force);
+  const g = String(gid || '');
+  const byGid = lists.lists.find((x) => String(x.list_create_gid || '') === g && g);
+  if (byGid) return byGid;
+  const parts = g.split('_');
+  const mine = parts.length >= 5 && parts[0] === 'collection' &&
+    String(parts[2]) === String(auth().userid);
+  if (!mine) return null;
+  const listid = Number(parts[3]) || 0;
+  return lists.lists.find((x) => Number(x.listid) === listid) || null;
+}
+
+// 歌单详情页要回同一套「我的 / 已收藏 / 不可编辑」口径。
+// 不是 collection_ 开头的（排行榜、搜索来的 special: 之类）不在「我的歌单」里。
+async function myListMeta(gid) {
+  const pid = String(gid || '');
+  if (pid.indexOf('collection_') !== 0 || !loggedIn()) return null;
+  const entry = await myListFor(pid, false).catch(() => null);
+  if (!entry) return { mine: false, saved: false, fixed: false };
+  const type = Number(entry.type || 0);
+  return {
+    mine: type === 0,
+    saved: type === 1,
+    fixed: Number(entry.is_def || 0) > 0,
+  };
 }
 
 export async function savePlaylist({ id, on }) {
   needLogin();
+  console.log('kugou-lite: savePlaylist ' + id + ' on=' + (on ? 1 : 0));
   const parts = String(id || '').split('_');
   if (parts.length < 5) throw fail(T('这个歌单打不开'), 'unavailable');
   const a = auth();
@@ -2102,6 +2145,7 @@ export async function savePlaylist({ id, on }) {
     if (!okRes(r)) throw fail(T('取消收藏失败，请稍后再试'));
   }
   resetListCaches();
+  console.log('kugou-lite: ' + (on ? '已收藏歌单 ' : '已取消收藏歌单 ') + String(id));
 }
 
 export async function followArtist({ id, on }) {
@@ -2164,4 +2208,3 @@ export async function menuAction({ id }) {
   if (ck.signed) return { toast: T('今天已经签过了') + '，' + days };
   return { toast: T('签到失败，请稍后再试') };
 }
-
